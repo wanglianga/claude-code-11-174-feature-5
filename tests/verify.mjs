@@ -1,223 +1,204 @@
-// Chromium 实测脚本：研究工作台导出窗修复验证
+// Chromium 实测脚本：双语核意页修复验证（390×844）
 // 运行：node tests/verify.mjs
-// 覆盖：三次正常下载逐次核内容、关窗后占用、补下载实际传输、另一项目导出尝试、
-//       R17 准备期间撤回 + 旧响应到达后再打开和点击、撤回后旧链接失效、
-//       存活下载对象合计字节（峰值 ≤ 650 KiB，撤回后为零）、本机已下载文件不受影响。
+// 覆盖：四状态（等待译稿/收到长译稿/修订后等待回译/可确认）同一滚动位置下核意入口
+//       纵向位移峰值 ≤ 18 CSS 像素；误译退回并保留原答与理由；旧译晚到不盖过新版、
+//       不能提交、不重获确认资格；新版实际确认；研究端只读到当前原答实际确认的译稿；
+//       Q2 拒答保持；原答/当前译稿/退回理由逐一看完；记录等待区高度与长译稿滚动区域。
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const OUT = path.join(ROOT, 'tests', 'downloads');
-fs.rmSync(OUT, { recursive: true, force: true });
-fs.mkdirSync(OUT, { recursive: true });
-
 const require = createRequire(import.meta.url);
 let chromium;
 try { chromium = require('playwright').chromium; }
 catch { chromium = require('/opt/node-22/lib/node_modules/playwright').chromium; }
 
 const PYTHON = fs.existsSync('/opt/python-3.12/bin/python3') ? '/opt/python-3.12/bin/python3' : 'python3';
-const KIB = 1024, NOTE_BYTES = 600 * KIB, PEAK_LIMIT = 650 * KIB;
-const sha256 = b => crypto.createHash('sha256').update(b).digest('hex');
-const ORIG = {
-  'R17': { file: 'notes.txt', sha: sha256(fs.readFileSync(path.join(ROOT, 'dist', 'notes.txt'))) },
-  'R28': { file: 'r28.txt', sha: sha256(fs.readFileSync(path.join(ROOT, 'dist', 'r28.txt'))) },
+const VIEW = { width: 390, height: 844 };
+const PEAK_LIMIT = 18; // CSS 像素
+
+const DATA = {
+  initial: JSON.parse(fs.readFileSync(path.join(ROOT, 'dist', 'initial.json'))),
+  old: JSON.parse(fs.readFileSync(path.join(ROOT, 'dist', 'old.json'))),
+  new: JSON.parse(fs.readFileSync(path.join(ROOT, 'dist', 'new.json'))),
 };
 
-const checks = [];
-let peak = 0;
-function check(name, cond, detail = '') {
-  checks.push({ name, pass: !!cond, detail });
-  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`);
-}
-async function sample(page, label) {
-  const m = await page.evaluate(async () => {
-    let total = 0; const items = [];
-    for (const [u, size] of window.__live) {
-      let valid = true;
-      try { await fetch(u).then(r => r.arrayBuffer()); } catch { valid = false; }
-      items.push({ url: u, size, valid });
-      if (valid) total += size;
-    }
-    return { total, items };
-  });
-  peak = Math.max(peak, m.total);
-  console.log(`  [存活下载对象] ${label}: ${m.total} 字节 (${(m.total / KIB).toFixed(1)} KiB), 对象数=${m.items.length}`);
-  return m;
-}
-
-async function main() {
-  // 启动样例环境（与附件一致的 lab.py）
-  const server = spawn(PYTHON, ['lab.py', 'dist'], { cwd: ROOT, env: { ...process.env, LAB_HOST: '127.0.0.1', LAB_PORT: '0' } });
-  const url = await new Promise((res, rej) => {
+function startServer(dir) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(PYTHON, [path.join(ROOT, 'lab.py'), dir], { cwd: ROOT });
     let buf = '';
-    server.stdout.on('data', d => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) res(buf.slice(0, i).trim()); });
-    server.on('exit', c => rej(new Error('server exited ' + c)));
-  });
-  console.log('工作台地址:', url);
-
-  const browser = await chromium.launch();
-  const ctx = await browser.newContext({ acceptDownloads: true });
-  await ctx.addInitScript(() => {
-    const live = new Map(); const all = [];
-    const oc = URL.createObjectURL.bind(URL), orv = URL.revokeObjectURL.bind(URL);
-    URL.createObjectURL = b => { const u = oc(b); live.set(u, b.size); all.push(u); return u; };
-    URL.revokeObjectURL = u => { live.delete(u); return orv(u); };
-    window.__live = live; window.__allUrls = all;
-  });
-  const page = await ctx.newPage();
-
-  const fileResponses = [];           // 笔记文件的真实网络响应（实际传输证据）
-  page.on('response', r => {
-    const p = new URL(r.url()).pathname;
-    if (p === '/notes.txt' || p === '/r28.txt') fileResponses.push({ path: p, status: r.status() });
-  });
-  const downloads = [];               // 全部下载事件
-  page.on('download', d => downloads.push(d));
-
-  const statusOf = id => page.locator(id).textContent();
-  const result = () => page.locator('#result').textContent();
-  const panelHidden = () => page.locator('#panel').isHidden();
-  const selectProject = async label => {
-    await page.selectOption('#project', label);
-    await page.waitForFunction(l => document.getElementById('project').dataset.session === l, label);
-  };
-  const fetchStatus = p => page.evaluate(async p => (await fetch(p)).status, p);
-  const savedFiles = [];
-  async function downloadVia(button, tag, person) {
-    const before = fileResponses.length;
-    const [dl] = await Promise.all([page.waitForEvent('download'), page.click(button)]);
-    const file = path.join(OUT, `${tag}.txt`);
-    await dl.saveAs(file);
-    const buf = fs.readFileSync(file);
-    savedFiles.push({ file, sha: sha256(buf) });
-    return { buf, sha: sha256(buf), newResponses: fileResponses.slice(before), want: ORIG[person] };
-  }
-
-  try {
-    await page.goto(url);
-    await page.waitForSelector('#project[data-ready="yes"]');
-
-    // ---------- 阶段 A：研究甲 / R17，首次打开导出窗 → 三次正常下载 ----------
-    console.log('\n== 阶段 A：研究甲 / R17 三次正常下载与关窗 ==');
-    check('A0 初始状态分别显示', (await statusOf('#st-booking')) === '已确认' && (await statusOf('#st-attend')) === '已参加'
-      && (await statusOf('#st-retain')) === '已保留' && (await statusOf('#st-export')) === '已许可',
-      `预约=${await statusOf('#st-booking')} 参加=${await statusOf('#st-attend')} 保留=${await statusOf('#st-retain')} 导出=${await statusOf('#st-export')}`);
-
-    await page.click('#open');
-    check('A1 首次打开导出窗', !(await panelHidden()));
-
-    const d1 = await downloadVia('#make', 'R17-第1次', 'R17');
-    check('A2 第1次下载内容完整', d1.buf.length === NOTE_BYTES && d1.sha === d1.want.sha,
-      `${d1.buf.length} 字节, sha256=${d1.sha.slice(0, 16)}…`);
-    const m1 = await sample(page, '第1次下载后（导出窗开着）');
-    check('A3 窗内占用不超过 650 KiB', m1.total <= PEAK_LIMIT, `${m1.total} 字节`);
-
-    await page.click('#close');
-    const m2 = await sample(page, '关闭导出窗后');
-    check('A4 关窗后占用为零', m2.total === 0, `${m2.total} 字节`);
-    check('A5 关窗后参与者状态仍可查看', (await statusOf('#st-booking')) === '已确认'
-      && (await statusOf('#st-attend')) === '已参加' && (await statusOf('#st-retain')) === '已保留');
-
-    await page.click('#open');
-    const d2 = await downloadVia('#make', 'R17-第2次-补下载', 'R17');
-    check('A6 补下载内容完整', d2.buf.length === NOTE_BYTES && d2.sha === d2.want.sha, `${d2.buf.length} 字节`);
-    check('A7 补下载发生实际传输', d2.newResponses.some(r => r.path === '/notes.txt' && r.status === 200),
-      JSON.stringify(d2.newResponses));
-    await sample(page, '补下载后（导出窗开着）');
-
-    const d3 = await downloadVia('#prepare', 'R17-第3次-重新准备', 'R17');
-    check('A8 第3次（重新准备）内容完整', d3.buf.length === NOTE_BYTES && d3.sha === d3.want.sha, `${d3.buf.length} 字节`);
-    const m3 = await sample(page, '重新准备替换后');
-    check('A9 替换后仍只有一份对象', m3.total === NOTE_BYTES && m3.items.length === 1, `${m3.total} 字节, 对象数=${m3.items.length}`);
-    await page.click('#close');
-    const m4 = await sample(page, '阶段A结束关窗后');
-    check('A10 三次下载后关窗占用为零', m4.total === 0);
-
-    // ---------- 阶段 B：另一项目导出尝试 ----------
-    console.log('\n== 阶段 B：另一项目与仅查看账号 ==');
-    await selectProject('研究乙');
-    check('B1 研究乙下 R17 为非本项目', (await statusOf('#st-export')) === '非本项目');
-    await page.click('#open');
-    check('B2 研究乙下 R17 打不开导出窗', await panelHidden(), `提示=${await result()}`);
-    check('B3 研究乙会话直连 R17 文件被拒', (await fetchStatus('/notes.txt')) === 403);
-
-    await page.selectOption('#person', 'R28');
-    await page.click('#open');
-    const d4 = await downloadVia('#make', 'R28-研究乙', 'R28');
-    check('B4 研究乙导出 R28 内容完整', d4.buf.length === NOTE_BYTES && d4.sha === d4.want.sha, `${d4.buf.length} 字节`);
-    await page.click('#close');
-
-    await selectProject('研究甲（仅查看）');
-    await page.selectOption('#person', 'R17');
-    check('B5 仅查看账号显示无导出权限', (await statusOf('#st-export')) === '当前账号无导出权限');
-    await page.click('#open');
-    const reqBefore = fileResponses.length, dlBefore = downloads.length;
-    await page.click('#make');
-    check('B6 仅查看账号导出被拦截', (downloads.length === dlBefore) && (fileResponses.length === reqBefore)
-      && (await result()) === '当前账号无导出权限', `提示=${await result()}`);
-    check('B7 仅查看会话直连 R17 文件被拒', (await fetchStatus('/notes.txt')) === 403);
-
-    // ---------- 阶段 C：R17 准备期间撤回，旧响应到达后再打开和点击 ----------
-    console.log('\n== 阶段 C：准备期间撤回 + 旧响应到达后再打开和点击 ==');
-    await selectProject('研究甲');
-    await page.click('#open');
-    const dlBeforeRace = downloads.length;
-    await Promise.all([
-      page.waitForRequest(r => r.url().endsWith('/notes.txt')), // 请求已在途
-      page.click('#make'),                                      // 开始准备（服务端延迟 0.46s）
-    ]);
-    await Promise.all([
-      page.waitForResponse(r => r.url().endsWith('/withdraw') && r.status() === 200),
-      page.click('#revoke'),                                     // 准备期间撤回
-    ]);
-    check('C1 撤回请求已被接受', (await statusOf('#st-export')) === '许可已撤回');
-    await page.waitForFunction(() => document.getElementById('result').textContent.includes('已丢弃')); // 旧响应到达并被处理
-    check('C2 旧响应到达后被丢弃', true, `提示=${await result()}`);
-    check('C3 撤回后未生成新下载', downloads.length === dlBeforeRace, `下载事件数=${downloads.length}`);
-    const m5 = await sample(page, '撤回后');
-    check('C4 撤回后存活对象为零', m5.total === 0, `${m5.total} 字节`);
-
-    await page.click('#close');
-    await page.click('#open');                                   // 关闭后再打开导出窗
-    const reqBefore2 = fileResponses.length;
-    await page.click('#make');
-    await page.click('#prepare');
-    check('C5 再打开后点击不再继续下载', downloads.length === dlBeforeRace && fileResponses.length === reqBefore2
-      && (await result()) === '许可已撤回', `提示=${await result()}`);
-    check('C6 撤回后直连 R17 文件被拒', (await fetchStatus('/notes.txt')) === 403);
-
-    const stale = await page.evaluate(async () => {
-      const bad = [];
-      for (const u of window.__allUrls) { try { await fetch(u); bad.push(u); } catch { } }
-      return { total: window.__allUrls.length, stillValid: bad };
+    proc.stdout.on('data', d => {
+      buf += d;
+      const line = buf.split('\n')[0].trim();
+      if (line.startsWith('http')) resolve({ proc, url: line });
     });
-    check('C7 历史下载链接全部失效', stale.stillValid.length === 0, `共 ${stale.total} 个历史链接, 仍有效 ${stale.stillValid.length} 个`);
-    check('C8 撤回后预约/参加/保留仍可查看', (await statusOf('#st-booking')) === '已确认'
-      && (await statusOf('#st-attend')) === '已参加' && (await statusOf('#st-retain')) === '已保留');
-
-    // ---------- 汇总 ----------
-    console.log('\n== 汇总 ==');
-    check('S1 峰值存活下载对象 ≤ 650 KiB', peak <= PEAK_LIMIT, `峰值 ${peak} 字节 (${(peak / KIB).toFixed(1)} KiB)`);
-    const finalLive = await sample(page, '流程结束');
-    check('S2 撤回后合计字节为零', finalLive.total === 0, `${finalLive.total} 字节`);
-    const intact = savedFiles.every(f => fs.existsSync(f.file) && sha256(fs.readFileSync(f.file)) === f.sha);
-    check('S3 本机已下载文件不受影响', intact, `${savedFiles.length} 个文件哈希复核`);
-    check('S4 全程下载次数符合预期', downloads.length === 4, `R17×3 + R28×1 = ${downloads.length}`);
-  } finally {
-    await browser.close();
-    server.kill();
-  }
-
-  const failed = checks.filter(c => !c.pass);
-  const report = { when: new Date().toISOString(), peakBytes: peak, peakLimit: PEAK_LIMIT, checks, failed: failed.length };
-  fs.writeFileSync(path.join(ROOT, 'tests', 'results.json'), JSON.stringify(report, null, 2));
-  console.log(`\n结果: ${checks.length - failed.length}/${checks.length} 通过, 峰值 ${peak} 字节 (${(peak / KIB).toFixed(1)} KiB)`);
-  process.exit(failed.length ? 1 : 0);
+    proc.on('error', reject);
+    setTimeout(() => reject(new Error('server start timeout')), 10000);
+  });
 }
 
-main().catch(e => { console.error('实测脚本异常:', e); process.exit(2); });
+const lines = [];
+let passed = 0, failed = 0;
+function check(id, cond, detail) {
+  const ok = !!cond;
+  ok ? passed++ : failed++;
+  lines.push(`${ok ? 'PASS' : 'FAIL'} ${id} ${detail}`);
+}
+const record = {};
+
+const { proc, url } = await startServer('dist');
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage({ viewport: VIEW });
+  const status = () => page.locator('#draft-status').textContent();
+  const waitStatus = t => page.waitForFunction(
+    s => document.getElementById('draft-status').textContent === s, t, { timeout: 6000 });
+  const firstLine = () => page.locator('#draft-lines p').first().textContent();
+  const measure = () => page.evaluate(() => {
+    const a = document.getElementById('actions').getBoundingClientRect();
+    const d = document.getElementById('draft');
+    return {
+      actionsTop: a.top, actionsBottom: a.bottom, scrollY: window.scrollY,
+      draftOffsetHeight: d.offsetHeight, draftClientHeight: d.clientHeight,
+      draftScrollHeight: d.scrollHeight, viewportH: window.innerHeight,
+    };
+  });
+
+  // ---- 状态一：等待译稿（initial.json 延迟 520ms，到达前测量）----
+  await page.goto(url, { waitUntil: 'domcontentloaded' });
+  const s1 = await measure();
+  check('A1', (await status()) === '等待译稿', `初始为等待译稿状态（实际：${await status()}）`);
+  check('A2', s1.scrollY === 0, `测量时窗口滚动位置为 0（实际 ${s1.scrollY}）`);
+  check('A3', (await page.locator('#q2').textContent()) === 'Q2 · 本人拒答', 'Q2 拒答状态在等待期保持');
+  check('A4', (await page.locator('#research').textContent()) === '未确认译稿不供采用', '研究端初始无可用译稿');
+  const src1 = await page.evaluate(() => {
+    const r = document.getElementById('source').getBoundingClientRect();
+    return { text: document.getElementById('source').textContent, top: r.top, bottom: r.bottom, h: innerHeight };
+  });
+  check('A5', src1.text === '我不使用 A' && src1.top >= 0 && src1.bottom <= src1.h,
+    `原答「${src1.text}」完整落在视口内（${src1.top.toFixed(1)}–${src1.bottom.toFixed(1)} / ${src1.h}）`);
+  record.waiting = { actionsTop: s1.actionsTop, draftHeight: s1.draftOffsetHeight };
+  check('A6', s1.draftOffsetHeight > 0, `等待期间译稿区占用区域高度 ${s1.draftOffsetHeight}px（已记录）`);
+
+  // ---- 状态二：收到长译稿 ----
+  await waitStatus('可确认的译稿');
+  const s2 = await measure();
+  const draftTexts = await page.locator('#draft-lines p').allTextContents();
+  const expectInitial = [DATA.initial.text, ...DATA.initial.lines];
+  check('A7', draftTexts.length === expectInitial.length && draftTexts.every((t, i) => t === expectInitial[i]),
+    `长译稿 ${draftTexts.length} 段与附件 initial.json 逐段一致（首段「${draftTexts[0]}」）`);
+  check('A8', s2.scrollY === 0 && s2.draftScrollHeight > s2.draftClientHeight,
+    `长译稿需在区内滚动阅读：内容高 ${s2.draftScrollHeight}px > 区域高 ${s2.draftClientHeight}px`);
+  record.longDraft = {
+    actionsTop: s2.actionsTop, clientHeight: s2.draftClientHeight,
+    scrollHeight: s2.draftScrollHeight, scrollNeeded: s2.draftScrollHeight - s2.draftClientHeight,
+  };
+  // 当前译稿逐一看完：每一段都能滚入译稿区可视范围
+  const readable = await page.evaluate(() => {
+    const d = document.getElementById('draft');
+    const kids = [...document.querySelectorAll('#draft-lines p')];
+    const out = [];
+    for (const k of kids) {
+      d.scrollTop += k.getBoundingClientRect().top - d.getBoundingClientRect().top - 4;
+      const r = k.getBoundingClientRect();
+      const dr = d.getBoundingClientRect();
+      out.push(r.top >= dr.top - 0.5 && r.bottom <= dr.bottom + 0.5);
+    }
+    return out;
+  });
+  check('A9', readable.length === expectInitial.length && readable.every(Boolean),
+    `长译稿 ${readable.length} 段逐段滚入译稿区均可完整看完`);
+  await page.evaluate(() => { document.getElementById('draft').scrollTop = 0; });
+
+  // ---- 误译退回：保留原答与退回理由，退回后不能确认 ----
+  await page.click('#reject');
+  check('A10', (await status()) === '译稿已退回', '误译已退回（状态：译稿已退回）');
+  const fb = await page.evaluate(() => {
+    const d = document.getElementById('draft');
+    d.scrollTop = 0;
+    const f = document.getElementById('feedback');
+    const fr = f.getBoundingClientRect();
+    const dr = d.getBoundingClientRect();
+    return { hidden: f.hidden, text: f.textContent, visible: fr.top >= dr.top - 0.5 && fr.bottom <= dr.bottom + 0.5 };
+  });
+  check('A11', !fb.hidden && fb.text === '退回：否定含义译反' && fb.visible,
+    `退回理由「${fb.text}」在译稿区内完整可见`);
+  check('A12', (await page.locator('#source').textContent()) === '我不使用 A', '退回后原答保留不变');
+  check('A13', (await firstLine()) === DATA.initial.text, '被退回的译稿仍留在译稿区可复核');
+  await page.click('#approve');
+  check('A14', (await page.locator('#result').textContent()) === '当前无可确认译稿' &&
+    (await page.locator('#research').textContent()) === '未确认译稿不供采用',
+    '退回后确认被拦截，研究端仍无译稿');
+
+  // ---- 旧译晚到竞态：重查旧译 → 立即修订原答 → 请求当前回译 ----
+  await page.click('#retry');                       // old.json 延迟 780ms 在途
+  await page.click('#edit');                        // 原答修订为「我只在周末使用 A」
+  const s3 = await measure();                       // 状态三：修订后等待回译
+  check('A15', (await page.locator('#source').textContent()) === '我只在周末使用 A' &&
+    (await status()) === '等待译稿', '修订后回到等待回译状态，原答已更新');
+  record.revisedWaiting = { actionsTop: s3.actionsTop };
+  await page.click('#load');                        // new.json 延迟 110ms 在途
+  await waitStatus('可确认的译稿');
+  const s4 = await measure();                       // 状态四：可确认
+  check('A16', (await firstLine()) === DATA.new.text, `当前回译先到：「${await firstLine()}」`);
+  record.confirmable = { actionsTop: s4.actionsTop };
+  await page.waitForTimeout(1000);                  // 等旧译（780ms 延迟）确实到达过
+  check('A17', (await firstLine()) === DATA.new.text && (await status()) === '可确认的译稿',
+    '迟到的旧译被作废：未盖过新版译稿');
+  check('A18', (await page.locator('#research').textContent()) === '未确认译稿不供采用',
+    '旧译到达后研究端仍无译稿（未重获确认资格）');
+
+  // ---- 新版实际确认 + 研究端读取 ----
+  await page.click('#approve');
+  check('A19', (await page.locator('#result').textContent()) === 'Q1 已确认', '新版译稿实际确认成功');
+  const research = await page.locator('#research').textContent();
+  check('A20', research === '我只在周末使用 A · I use A only on weekends',
+    `研究端只读到当前原答实际确认的译稿：「${research}」`);
+  check('A21', (await page.locator('#q2').textContent()) === 'Q2 · 本人拒答', '全流程后 Q2 拒答状态保持');
+
+  // ---- 位移峰值：四状态同一滚动位置（scrollY=0）----
+  const tops = [s1.actionsTop, s3.actionsTop, s2.actionsTop, s4.actionsTop];
+  const peak = Math.max(...tops) - Math.min(...tops);
+  const allInViewport = [s1, s2, s3, s4].every(s => s.actionsTop >= 0 && s.actionsBottom <= s.viewportH);
+  record.peakDisplacementPx = peak;
+  record.tops = {
+    waiting: s1.actionsTop, longDraft: s2.actionsTop,
+    revisedWaiting: s3.actionsTop, confirmable: s4.actionsTop,
+  };
+  check('A22', allInViewport, `四种状态下核意入口均在视口内（顶边 ${tops.map(t => t.toFixed(1)).join(' / ')}）`);
+  check('A23', peak <= PEAK_LIMIT, `核意入口纵向位移峰值 ${peak.toFixed(2)}px ≤ ${PEAK_LIMIT}px`);
+
+  // ---- 页面二：同版本内重查已退回旧译，也不得重获确认资格 ----
+  const page2 = await browser.newPage({ viewport: VIEW });
+  const status2 = () => page2.locator('#draft-status').textContent();
+  await page2.goto(url, { waitUntil: 'domcontentloaded' });
+  await page2.waitForFunction(s => document.getElementById('draft-status').textContent === s,
+    '可确认的译稿', { timeout: 6000 });
+  await page2.click('#reject');
+  await page2.click('#retry');                      // old.json 780ms 后到达，版本未变
+  await page2.waitForTimeout(1000);
+  check('A24', (await status2()) === '译稿已退回',
+    `重查到的已退回旧译保持退回态（实际：${await status2()}）`);
+  await page2.click('#approve');
+  check('A25', (await page2.locator('#result').textContent()) === '当前无可确认译稿' &&
+    (await page2.locator('#research').textContent()) === '未确认译稿不供采用',
+    '已退回旧译不能确认，研究端仍无译稿');
+  await page2.close();
+
+  record.viewport = VIEW;
+  fs.writeFileSync(path.join(ROOT, 'tests', 'results.json'), JSON.stringify(record, null, 2));
+} finally {
+  await browser.close();
+  proc.kill();
+}
+
+for (const l of lines) console.log(l);
+console.log(`\n记录：等待期间译稿区占用高度 ${record.waiting.draftHeight}px；` +
+  `读完长译稿需滚动区域 ${record.longDraft.scrollNeeded}px` +
+  `（内容高 ${record.longDraft.scrollHeight}px / 区域高 ${record.longDraft.clientHeight}px）`);
+console.log(`记录：四状态核意入口顶边 ${JSON.stringify(record.tops)}，位移峰值 ${record.peakDisplacementPx.toFixed(2)}px`);
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

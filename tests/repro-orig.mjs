@@ -1,85 +1,91 @@
-// 对照实测：复现附件原始发布版（tests/original）的两个缺陷。
-// 仅用于证明问题来源，不作为交付验收。运行：node tests/repro-orig.mjs
+// 对照实测：复现附件原始发布版（tests/original）的缺陷，仅用于证明问题来源，不作为交付验收。
+// 运行：node tests/repro-orig.mjs
+// 复现点：① 长译稿晚到把核意入口推出屏幕（位移远超 18px）；
+//         ② 修订原答后迟到的旧译盖过新版译稿并重新取得确认资格；
+//         ③ 误译退回后仍可被确认并流向研究端。
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SRC = process.env.APP_DIR ? path.resolve(process.env.APP_DIR) : path.join(ROOT, 'tests', 'original');
-// 组装运行目录：旧版页面 + 数据文件（数据文件与修复版一致，取自 dist/）
-const APP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'orig-release-'));
-for (const f of fs.readdirSync(SRC)) fs.copyFileSync(path.join(SRC, f), path.join(APP_DIR, f));
-for (const f of ['notes.txt', 'r28.txt'])
-  if (!fs.existsSync(path.join(APP_DIR, f))) fs.copyFileSync(path.join(ROOT, 'dist', f), path.join(APP_DIR, f));
+const SRC = path.join(ROOT, 'tests', 'original');
 const require = createRequire(import.meta.url);
 let chromium;
 try { chromium = require('playwright').chromium; }
 catch { chromium = require('/opt/node-22/lib/node_modules/playwright').chromium; }
+
 const PYTHON = fs.existsSync('/opt/python-3.12/bin/python3') ? '/opt/python-3.12/bin/python3' : 'python3';
-const KIB = 1024;
+const VIEW = { width: 390, height: 844 };
 
-async function main() {
-  const server = spawn(PYTHON, ['lab.py', APP_DIR], { cwd: ROOT, env: { ...process.env, LAB_HOST: '127.0.0.1', LAB_PORT: '0' } });
-  const url = await new Promise((res, rej) => {
+function startServer(dir) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(PYTHON, [path.join(ROOT, 'lab.py'), dir], { cwd: ROOT });
     let buf = '';
-    server.stdout.on('data', d => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) res(buf.slice(0, i).trim()); });
-    server.on('exit', c => rej(new Error('server exited ' + c)));
+    proc.stdout.on('data', d => {
+      const line = (buf += d).split('\n')[0].trim();
+      if (line.startsWith('http')) resolve({ proc, url: line });
+    });
+    proc.on('error', reject);
+    setTimeout(() => reject(new Error('server start timeout')), 10000);
   });
-  console.log(`对照对象: ${SRC}（运行目录 ${APP_DIR}）@ ${url}`);
-
-  const browser = await chromium.launch();
-  const ctx = await browser.newContext({ acceptDownloads: true });
-  await ctx.addInitScript(() => {
-    const live = new Map();
-    const oc = URL.createObjectURL.bind(URL), orv = URL.revokeObjectURL.bind(URL);
-    URL.createObjectURL = b => { const u = oc(b); live.set(u, b.size); return u; };
-    URL.revokeObjectURL = u => { live.delete(u); return orv(u); };
-    window.__live = live;
-  });
-  const page = await ctx.newPage();
-  const liveBytes = () => page.evaluate(() => [...window.__live.values()].reduce((a, b) => a + b, 0));
-  let downloads = 0;
-  page.on('download', () => downloads++);
-
-  try {
-    await page.goto(url);
-    await page.waitForSelector('#project[data-ready="yes"]');
-
-    // 缺陷 1：连续「打开 → 下载 → 关闭」三轮
-    for (let i = 1; i <= 3; i++) {
-      await page.click('#open');
-      await Promise.all([page.waitForEvent('download'), page.click('#make')]);
-      await page.click('#close');
-      console.log(`第 ${i} 轮 下载+关窗 后, 存活下载对象合计 ${await liveBytes()} 字节 (${(await liveBytes()) / KIB} KiB)`);
-    }
-    const leaked = await liveBytes();
-    console.log(`缺陷 1 [${leaked > 650 * KIB ? '复现' : '未复现'}] 关窗三轮后仍存活 ${leaked} 字节 (${(leaked / KIB).toFixed(1)} KiB) — 超过 650 KiB 上限`);
-
-    // 缺陷 2：准备期间撤回，旧响应到达后仍成交；再打开还能继续下载
-    await page.click('#open');
-    const before = downloads;
-    await Promise.all([
-      page.waitForRequest(r => r.url().endsWith('/notes.txt')),
-      page.click('#make'),
-    ]);
-    await Promise.all([
-      page.waitForResponse(r => r.url().endsWith('/withdraw')),
-      page.click('#revoke'),
-    ]);
-    await page.waitForTimeout(1200); // 等旧响应（0.46s 延迟）落地
-    console.log(`缺陷 2a [${downloads > before ? '复现' : '未复现'}] 撤回后旧响应仍生成下载: 新增下载 ${downloads - before} 次, 存活 ${await liveBytes()} 字节`);
-    await page.click('#close');
-    await page.click('#open');
-    const before2 = downloads;
-    await page.click('#make');
-    await page.waitForTimeout(1200);
-    console.log(`缺陷 2b [${downloads > before2 ? '复现' : '未复现'}] 撤回后再打开导出窗点击, 新增下载 ${downloads - before2} 次, 存活 ${await liveBytes()} 字节`);
-  } finally {
-    await browser.close();
-    server.kill();
-  }
 }
-main().catch(e => { console.error('对照脚本异常:', e); process.exit(2); });
+
+const { proc, url } = await startServer(SRC);
+const browser = await chromium.launch();
+const out = [];
+try {
+  const page = await browser.newPage({ viewport: VIEW });
+  const waitStatus = t => page.waitForFunction(
+    s => document.getElementById('draft-status').textContent === s, t, { timeout: 6000 });
+  const actionsTop = () => page.evaluate(() => ({
+    top: document.getElementById('actions').getBoundingClientRect().top,
+    bottom: document.getElementById('actions').getBoundingClientRect().bottom,
+    scrollY: window.scrollY, h: window.innerHeight,
+  }));
+
+  // ① 布局缺陷：等待译稿 → 收到长译稿，核意入口被推出屏幕
+  await page.goto(url, { waitUntil: 'domcontentloaded' });
+  const before = await actionsTop();
+  await waitStatus('可确认的译稿');
+  const after = await actionsTop();
+  const shift = after.top - before.top;
+  out.push(`① 长译稿到达前后核意入口顶边：${before.top.toFixed(1)}px → ${after.top.toFixed(1)}px，` +
+    `纵向位移 ${shift.toFixed(1)}px（限值 18px），入口底边 ${after.bottom.toFixed(1)}px / 视口高 ${after.h}px` +
+    `${after.top >= after.h ? '，确认入口已被推出视口' : ''}`);
+  out.push(shift > 18 ? '   → 复现：位移远超 18px' : '   → 未复现');
+
+  // ② 竞态缺陷：重查旧译 → 立即修订原答 → 请求当前回译，旧译晚到盖过新版
+  await page.click('#retry');   // old.json 延迟 780ms
+  await page.click('#edit');    // 原答改为「我只在周末使用 A」
+  await page.click('#load');    // new.json 延迟 110ms
+  await waitStatus('可确认的译稿');
+  const arrivedFirst = await page.locator('#draft p').first().textContent();
+  await page.waitForTimeout(1000); // 旧译随后到达
+  const overwritten = await page.locator('#draft p').first().textContent();
+  out.push(`② 当前回译先到「${arrivedFirst}」，旧译晚到后译稿区首段变为「${overwritten}」`);
+  out.push(overwritten === 'I use A' ? '   → 复现：迟到的旧译盖过了新版译稿' : '   → 未复现');
+  await page.click('#approve');
+  const research = await page.locator('#research').textContent();
+  out.push(`   对修订后原答确认迟到的旧译，研究端读到：「${research}」`);
+  out.push(research === '我只在周末使用 A · I use A' ? '   → 复现：旧译重新取得确认资格并被采用' : '   → 未复现');
+
+  // ③ 退回缺陷：误译退回后仍可确认
+  const page2 = await browser.newPage({ viewport: VIEW });
+  await page2.goto(url, { waitUntil: 'domcontentloaded' });
+  await page2.waitForFunction(s => document.getElementById('draft-status').textContent === s,
+    '可确认的译稿', { timeout: 6000 });
+  await page2.click('#reject');
+  const st = await page2.locator('#draft-status').textContent();
+  await page2.click('#approve');
+  const research2 = await page2.locator('#research').textContent();
+  out.push(`③ 误译退回（状态：${st}）后点击确认，研究端读到：「${research2}」`);
+  out.push(research2 === '我不使用 A · I use A' ? '   → 复现：已退回的误译仍被确认并流向研究端' : '   → 未复现');
+  await page2.close();
+} finally {
+  await browser.close();
+  proc.kill();
+}
+
+for (const l of out) console.log(l);

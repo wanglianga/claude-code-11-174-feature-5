@@ -1,64 +1,32 @@
 
 const el=id=>document.getElementById(id);
-el('app').innerHTML=`<h1>研究工作台</h1><label>项目 <select id=project><option>研究甲</option><option>研究乙</option><option>研究甲（仅查看）</option></select></label>
- <label>参与者 <select id=person><option>R17</option><option>R28</option></select></label>
- <p id=session></p><p id=consent></p>
- <button id=open>打开导出窗</button><button id=revoke>撤回 R17 导出许可</button>
- <section id=panel hidden><button id=make>下载笔记</button><button id=prepare>重新准备当前文件</button>
- <button id=close>关闭导出窗</button></section>
- <output id=result></output>`;
-let withdrawn=false,version=0,blobUrl=null;
-const extant=new Set();
-const person=()=>el('person').value;
-const roles={'研究甲':'alpha','研究乙':'beta','研究甲（仅查看）':'alpha-reader'};
-const matches=id=>id==='R17'?el('project').value!=='研究乙':el('project').value==='研究乙';
-const allowed=id=>(id!=='R17'||!withdrawn)&&el('project').value!=='研究甲（仅查看）';
-async function login(){
- const response=await fetch('/sample-session',{method:'POST',headers:{'Content-Type':'application/json'},
-     body:JSON.stringify({role:roles[el('project').value]})});
- if(!response.ok)throw Error('无法建立样例会话');
- await response.json();
- el('project').dataset.session=el('project').value;
-}
-function drop(url){URL.revokeObjectURL(url);extant.delete(url);}
-function reset(){for(const url of extant)drop(url);blobUrl=null;}
-function show(){
- const id=person();el('session').textContent=matches(id)?id+' · 预约已确认 · 已参加 · 笔记保留':'非本项目';
- el('consent').textContent=matches(id)?(allowed(id)?'导出已许可':
-   withdrawn?'导出许可已撤回':'当前账号无导出权限'):'';
-}
-function status(s){el('result').textContent=s;}
-el('open').onclick=()=>{
- const id=person();
- if(!matches(id)){status('非本项目');return;}
- el('panel').hidden=false;status('导出窗已打开');
-};
-function switchContext(){el('panel').hidden=true;version+=1;reset();show();}
-el('project').onchange=async()=>{switchContext();el('open').disabled=true;try{await login();}finally{el('open').disabled=false;}};
-el('person').onchange=switchContext;
-el('close').onclick=()=>{el('panel').hidden=true;status('导出窗已关闭');};
-el('revoke').onclick=async()=>{
- const response=await fetch('/withdraw',{method:'POST'});
- if(!response.ok){status('无权撤回');return;}
- withdrawn=true;version+=1;show();
-};
-async function download(force){
- const id=person();
- if(!matches(id)){status('非本项目');return;}
- if(!allowed(id)){status(el('consent').textContent);return;}
- const epoch=version;status('正在准备 '+id);
- let url=blobUrl;
- if(!url||force){
-   const response=await fetch(id==='R17'?'/notes.txt':'/r28.txt');
-   if(!response.ok){status('服务拒绝导出');return;}
-   const file=await response.blob();
-   
-   if(blobUrl)drop(blobUrl);
-   url=URL.createObjectURL(file);extant.add(url);
-   if(false)blobUrl=url;
- }
- const a=document.createElement('a');a.href=url;a.download=id+'.txt';a.click();status(id+' 已生成');
+el('app').innerHTML=`<h1>Q1 · 双语核意</h1><p id=source>我不使用 A</p>
+ <button id=reject>退回误译</button><button id=retry>重查旧译</button><button id=edit>修订原答</button><button id=load>请求当前回译</button>
+ <p id=feedback></p><p id=draft-status>等待译稿</p><section id=draft aria-label=译稿></section>
+ <div id=actions><button id=approve>确认当前译意</button></div>
+ <p id=q2>Q2 · 本人拒答</p><p id=research>未确认译稿不供采用</p><output id=result></output>`;
+let version=1,active=null,returned=false;
+async function load(name){
+ const row=await(await fetch('/'+name+'.json')).json();
  
+ active=row;el('draft-status').textContent='可确认的译稿';
+ el('draft').replaceChildren(...[row.text,...row.lines].map(text=>{
+   const item=document.createElement('p');item.textContent=text;return item;
+ }));
 }
-el('make').onclick=()=>download(false);el('prepare').onclick=()=>download(true);
-await login();show();el('project').dataset.ready='yes';
+el('reject').onclick=()=>{
+ 
+ el('draft-status').textContent='译稿已退回';el('feedback').textContent='退回：否定含义译反';
+ el('research').textContent='未确认译稿不供采用';
+};
+el('retry').onclick=()=>load('old');
+el('edit').onclick=()=>{
+ version=2;returned=false;active=null;el('draft-status').textContent='等待译稿';
+ el('source').textContent='我只在周末使用 A';el('draft').replaceChildren();el('research').textContent='未确认译稿不供采用';
+};
+el('load').onclick=()=>load('new');
+el('approve').onclick=()=>{
+ if(!active||returned){el('result').textContent='当前无可确认译稿';return;}
+ el('research').textContent=el('source').textContent+' · '+active.text;el('result').textContent='Q1 已确认';
+};
+load('initial');

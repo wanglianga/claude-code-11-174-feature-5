@@ -1,0 +1,15 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>双语核意</title><style>
+*{box-sizing:border-box}
+body{font:16px system-ui;margin:28px auto;max-width:830px;padding:0 16px;color:#182536;background:#f4f7fa}
+button,input,select{font:inherit;margin:4px;padding:6px}
+section,article,aside{background:#fff;padding:12px;margin:9px 0;border:1px solid #a4b3c6}
+img{vertical-align:middle} output{display:block;color:#173e73}
+#controls{display:flex;flex-wrap:wrap}
+/* 译稿区固定高度：等待占位、长译稿、退回理由都在区内逐条滚动看完，
+   区域外布局（含核意入口）不随译稿到达/清空而移动 */
+#draft{height:232px;overflow-y:auto}
+#draft p{margin:4px 0}
+#feedback{margin:0 0 8px;color:#8a1f1f}
+.placeholder{color:#5b6b80}
+#actions{margin:9px 0}
+</style><main id="app"></main><script type="module" src="/app.js"></script></html>
